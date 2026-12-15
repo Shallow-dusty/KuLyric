@@ -1,0 +1,31 @@
+# SwiftPM, Xcode and local bundles
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.dylib
+*.dSYM/
+*.app/
+/dist/
+.DS_Store
+
+# Local signing and environment files
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.mobileprovision
+
+# Never publish listening data, lyrics, exports or backups
+*.sqlite
+*.sqlite-*
+*.sqlite.pending.json
+*.krc
+*.lrc
+*.bak
+lyrics-cache/
+config.json
+track-offsets.json
+kulyric-listening-stats.*
