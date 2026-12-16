@@ -173,6 +173,12 @@ public struct ParsedLyric: Equatable, Sendable, Codable {
         return true
     }
 
+    func fitsRecording(_ track: TrackInfo) -> Bool {
+        guard isValidTimeline, let last = lines.last else { return false }
+        // Some providers stretch the final word through the outro; compare its start.
+        return track.duration <= 0 || Double(last.startMs) <= (track.duration + 5) * 1000
+    }
+
     /// Binary search for active line & next line at the given song time (ms) with additional offset.
     public func snapshot(atTimeMs rawTimeMs: Int, extraOffsetMs: Int = 0, calculateProgress: Bool = true) -> LyricSnapshot {
         guard !lines.isEmpty else {

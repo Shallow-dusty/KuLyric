@@ -20,7 +20,7 @@ swift run KuLyric
 |---|---|
 | [`Bridge/mr_bridge.m`](Bridge/mr_bridge.m) | 动态加载 MediaRemote，读取播放快照，通过标准输入输出收发命令、JSON 行和心跳 |
 | [`KuLyricApp/Services`](Sources/KuLyricApp/Services) | 管理桥接子进程、过滤媒体来源、协调歌词请求、记录播放事件、注册快捷键 |
-| [`KuLyricCore/Lyrics`](Sources/KuLyricCore/Lyrics) | 本地文件索引、在线候选、版本匹配、KRC 解码与 LRC 解析 |
+| [`KuLyricCore/Lyrics`](Sources/KuLyricCore/Lyrics) | `KugouTrackResolver` 只读关联 `RecentPlay → Allmusic → LyricAdjust`，通过 `filemgr.sqlite` 补充音频 Hash；本地文件索引、在线候选、版本匹配与 KRC/LRC 解析 |
 | [`KuLyricCore/Models`](Sources/KuLyricCore/Models) | 录音身份、时间插值、歌词快照、配置和统计模型 |
 | [`KuLyricCore/Storage`](Sources/KuLyricCore/Storage) | 会话划分、分时统计、SQLite 迁移与失败重试 |
 | [`KuLyricApp/Overlay`](Sources/KuLyricApp/Overlay) | AppKit 面板事件、窗口锚点、SwiftUI 横竖排和 Core Text 字形测量 |

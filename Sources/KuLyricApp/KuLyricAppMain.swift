@@ -52,6 +52,10 @@ final class KuLyricAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         setupHotKeys()
 
         coordinator.start()
+        if CommandLine.arguments.contains("--choose-kugou-directory") {
+            openDashboard(section: .behavior)
+            coordinator.chooseKugouFolder()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

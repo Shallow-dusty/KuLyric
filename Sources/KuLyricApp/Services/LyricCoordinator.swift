@@ -13,9 +13,14 @@ private final class RenderState {
 public final class LyricCoordinator: ObservableObject {
     @Published public var config: LyricAppearanceConfig {
         didSet {
+            if oldValue.preferLocalKugouCache != config.preferLocalKugouCache {
+                if config.preferLocalKugouCache { folderAccess.restore() } else { folderAccess.stop() }
+                folderMessage = nil
+            }
             scheduleConfigSave()
             onConfigChanged?(config)
-            if oldValue.onlyShowForKugou != config.onlyShowForKugou || oldValue.allowOtherPlayerSearch != config.allowOtherPlayerSearch {
+            if oldValue.onlyShowForKugou != config.onlyShowForKugou || oldValue.allowOtherPlayerSearch != config.allowOtherPlayerSearch ||
+                oldValue.preferLocalKugouCache != config.preferLocalKugouCache {
                 handlePlaybackUpdate(lastSystemTrack, refresh: true)
                 monitor.requestRefresh()
             }
@@ -53,6 +58,9 @@ public final class LyricCoordinator: ObservableObject {
     public var onConfigChanged: ((LyricAppearanceConfig) -> Void)?
     public var onOrientationChanged: ((LyricOrientation) -> Void)?
 
+    let folderAccess: KugouFolderAccess
+    @Published private(set) var catalogReadable = false
+    @Published private(set) var folderMessage: String?
     private let monitor = KugouPlaybackMonitor()
     private let recorder: ListeningRecorder
     private var renderTimer: Timer?
@@ -77,6 +85,7 @@ public final class LyricCoordinator: ObservableObject {
     ) {
         self.configStore = configStore
         self.lyricClient = lyricClient
+        self.folderAccess = KugouFolderAccess(directory: lyricClient.kugouDataDirectory)
         self.statsStore = statsStore
         self.recorder = ListeningRecorder(store: statsStore)
         self.config = configStore.loadConfig()
@@ -88,6 +97,7 @@ public final class LyricCoordinator: ObservableObject {
     }
 
     public func start() {
+        if config.preferLocalKugouCache { folderAccess.restore() }
         startStatsHeartbeat()
         let events = NSWorkspace.shared.notificationCenter
         sleepObserver = events.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -117,6 +127,7 @@ public final class LyricCoordinator: ObservableObject {
         statsTimer?.invalidate()
         lyricFetchTask?.cancel()
         recorder.finish()
+        folderAccess.stop()
         configStore.saveConfig(config)
         configStore.saveTrackOffsets(trackOffsets)
         monitor.stop()
@@ -185,6 +196,42 @@ public final class LyricCoordinator: ObservableObject {
         evaluateOverlayVisibility()
         updateRenderTimerState()
         tickRender()
+    }
+
+    func checkKugouFolder(retry: Bool = false) {
+        catalogReadable = config.preferLocalKugouCache && lyricClient.canReadKugouCatalog
+        if retry {
+            folderMessage = nil
+            if catalogReadable, currentTrack?.isKugou == true { requestLyrics(.automatic) }
+        }
+    }
+
+    func chooseKugouFolder() {
+        guard config.preferLocalKugouCache else { return }
+        folderAccess.choose { [weak self] url in
+            guard let self, self.config.preferLocalKugouCache else { return }
+            guard self.folderAccess.accepts(url) else {
+                self.folderMessage = "目录不符，请按下方路径选择酷狗的数据文件夹。"
+                return
+            }
+            self.folderAccess.activate(url)
+            self.checkKugouFolder(retry: true)
+            guard self.catalogReadable else {
+                self.folderAccess.stop()
+                self.folderMessage = "仍无法读取曲库，请确认酷狗已运行并检查系统隐私设置，再点重试。"
+                return
+            }
+            if !self.folderAccess.remember(url) {
+                self.folderMessage = "本次可用，重启后可能需要重新选择目录。"
+            } else {
+                self.folderMessage = "已记住目录，自动匹配已启用。"
+            }
+        }
+    }
+
+    func forgetKugouFolder() {
+        folderAccess.forget()
+        config.preferLocalKugouCache = false
     }
 
     public func reloadCurrentLyric() { requestLyrics(.refresh) }
@@ -316,12 +363,19 @@ public final class LyricCoordinator: ObservableObject {
                 }
                 if let lyric = result.lyric {
                     self.currentLyric = lyric
-                    self.statusMessage = "\(result.cached ? "本地缓存 · " : "")\(lyric.source.rawValue) · \(lyric.lines.count) 行"
+                    let route = result.cached ? "本地缓存 · " : (result.mixID == nil ? "" : "ID 匹配 · ")
+                    self.statusMessage = "\(route)\(lyric.source.rawValue) · \(lyric.lines.count) 行"
                     self.tickRender()
                     self.updateRenderTimerState()
                     do { try lyricClient.commit(result, for: key, manual: manual) }
                     catch { self.statusMessage = "歌词已加载，缓存写入失败" }
-                } else { self.statusMessage = "未找到匹配歌词" }
+                } else if result.candidates.isEmpty {
+                    self.statusMessage = "未找到匹配歌词"
+                } else if !result.candidates.contains(where: { LyricMatcher.accepts($0, for: track) }) {
+                    self.statusMessage = "候选曲名、歌手或时长不符 · 可手选版本"
+                } else {
+                    self.statusMessage = "歌词内容为空或版本不符 · 可手选版本"
+                }
             } catch {
                 guard let self, !Task.isCancelled, self.requestGeneration == generation else { return }
                 switch error {

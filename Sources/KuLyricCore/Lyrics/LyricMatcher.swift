@@ -6,28 +6,79 @@ public enum LyricMatcher {
             .components(separatedBy: .whitespacesAndNewlines).joined()
     }
 
-    // KRC [ti:] may append a soundtrack credit omitted by Now Playing and search.
-    // Do not remove arbitrary parentheses: Live, remix, covers and backing tracks are distinct.
+    private static let brackets: [Character: Character] = [")": "(", "）": "（", "]": "[", "】": "【"]
+
+    private static func splitSuffix(_ value: String) -> (base: String, suffix: String)? {
+        guard let end = value.last, let open = brackets[end],
+              let start = value.lastIndex(of: open) else { return nil }
+        let base = value[..<start].trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = value[value.index(after: start)..<value.index(before: value.endIndex)]
+        guard !base.isEmpty, !suffix.isEmpty, !suffix.contains(end) else { return nil }
+        return (base, String(suffix))
+    }
+
+    private static func isVersion(_ suffix: String) -> Bool {
+        let markers = ["live", "remix", "mix", "cover", "feat", "acoustic", "instrumental", "demo", "edit",
+                       "remaster", "version", "ver.", "dj", "karaoke", "伴奏", "翻唱", "现场", "重制", "混音",
+                       "纯音乐", "版", "合唱", "独唱", "翻录", "清唱", "串烧", "加速", "降调", "升调", "慢速"]
+        return suffix == "ver" || markers.contains { suffix.contains($0) }
+    }
+
+    // Soundtrack credits can be contributed by the KRC even when absent from Now Playing.
     static func titleKey(_ value: String) -> String {
         let title = normalized(value)
-        guard title.hasSuffix(")"), let start = title.lastIndex(of: "("), start != title.startIndex else { return title }
-        let credit = title[title.index(after: start)..<title.index(before: title.endIndex)]
+        guard let (base, credit) = splitSuffix(title), !isVersion(credit) else { return title }
         let suffixes = ["主题曲", "片头曲", "片尾曲", "插曲", "推广曲", "宣传曲", "主题歌"]
-        let versions = ["live", "remix", "cover", "伴奏", "翻唱", "现场", "重制", "混音", "纯音乐", "版"]
-        guard suffixes.contains(where: { credit.hasSuffix($0) }),
-              !versions.contains(where: { credit.contains($0) }) else { return title }
-        return String(title[..<start])
+        return suffixes.contains(where: { credit.hasSuffix($0) }) ? base : title
+    }
+
+    // A display-only subtitle may be missing from the search index and local filename.
+    // Keep the original spelling and spaces for the actual network query.
+    static func searchBase(_ title: String) -> String {
+        guard let (base, suffix) = splitSuffix(title), !isVersion(normalized(suffix)) else { return title }
+        return base
+    }
+
+    private static func artistMatches(_ artist: String, _ target: String) -> Bool {
+        if artist == target { return true }
+        let separators = CharacterSet(charactersIn: "、/,&;＆")
+        func credits(_ name: String) -> [String] {
+            name.components(separatedBy: separators).filter { !$0.isEmpty }
+        }
+        func aliases(_ name: String) -> [String] {
+            guard let (base, alias) = splitSuffix(name) else { return [] }
+            return [base, alias]
+        }
+        var remaining = credits(artist)
+        let expected = credits(target)
+        guard remaining.count == expected.count, !expected.isEmpty else { return false }
+        // Consume exact credits first. Never accept a solo credit for a collaboration.
+        var unmatched: [String] = []
+        for name in expected {
+            if let index = remaining.firstIndex(of: name) { remaining.remove(at: index) }
+            else { unmatched.append(name) }
+        }
+        for name in unmatched {
+            guard let i = remaining.firstIndex(where: { aliases(name).contains($0) || aliases($0).contains(name) }) else { return false }
+            remaining.remove(at: i)
+        }
+        return true
     }
 
     static func matches(title: String, artist: String, track: TrackInfo) -> Bool {
-        let title = titleKey(title), artist = normalized(artist)
-        guard !title.isEmpty, title == titleKey(track.title) else { return false }
+        let title = titleKey(title), expected = titleKey(track.title)
+        guard !title.isEmpty, !expected.isEmpty else { return false }
         let target = normalized(track.artist)
-        return target.isEmpty || (!artist.isEmpty && target == artist)
+        // Only the player may supply an extra free-form subtitle. Do not collapse
+        // two different subtitles, or discard an unknown edition in a downloaded file.
+        guard title == expected || (!target.isEmpty && title == searchBase(expected)) else { return false }
+        return target.isEmpty || artistMatches(normalized(artist), target)
     }
 
     public static func accepts(_ candidate: KugouLyricCandidate, for track: TrackInfo) -> Bool {
         guard matches(title: candidate.song, artist: candidate.singer, track: track) else { return false }
-        return track.duration <= 0 || candidate.durationMs <= 0 || abs(Double(candidate.durationMs) / 1000 - track.duration) <= 8
+        let subtitle = titleKey(candidate.song) != titleKey(track.title)
+        guard track.duration > 0, candidate.durationMs > 0 else { return !subtitle }
+        return abs(Double(candidate.durationMs) / 1000 - track.duration) <= (subtitle ? 2 : 8)
     }
 }

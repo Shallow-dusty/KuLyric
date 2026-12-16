@@ -144,7 +144,7 @@ public struct LayoutAndVerticalSettingsView: View {
                                 .disabled(coordinator.isLoadingLyric)
                             }
                         } else {
-                            ForEach(coordinator.lyricCandidates.prefix(8)) { cand in
+                            ForEach(coordinator.lyricCandidates) { cand in
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(cand.song.isEmpty ? "未知曲名" : cand.song)

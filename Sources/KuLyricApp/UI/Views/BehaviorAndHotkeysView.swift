@@ -5,7 +5,6 @@ import SwiftUI
 
 public struct BehaviorAndHotkeysView: View {
     @ObservedObject public var coordinator: LyricCoordinator
-    @State private var localAccess = false
     @State private var cachedCount: Int = 0
     @State private var loginError: String?
     @State private var launchAtLogin: Bool = false
@@ -68,25 +67,34 @@ public struct BehaviorAndHotkeysView: View {
 
                     Divider()
 
-                    Toggle("优先读取酷狗本机缓存的 KRC 歌词", isOn: $coordinator.config.preferLocalKugouCache)
-
-                    HStack {
-                        let ok = localAccess
-                        Label(
-                            ok ? "酷狗本地缓存目录可访问" : "酷狗缓存目录不可访问或尚未创建，可使用在线歌词",
-                            systemImage: ok ? "checkmark.seal.fill" : "info.circle"
-                        )
+                    Toggle("优先读取酷狗本机缓存", isOn: $coordinator.config.preferLocalKugouCache)
+                    Text("只读查询酷狗曲库和歌词文件。在线补搜时可使用酷狗歌曲 ID 与音频 Hash。")
                         .font(.caption)
-                        .foregroundStyle(ok ? .green : .secondary)
-                        Spacer()
-                        if !ok {
-                            Button("前往系统设置") {
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                                    NSWorkspace.shared.open(url)
-                                }
+                        .foregroundStyle(.secondary)
+
+                    if coordinator.config.preferLocalKugouCache {
+                        let ok = coordinator.catalogReadable
+                        HStack {
+                            Label(ok ? "酷狗曲库可读 · ID 匹配已启用" : "酷狗曲库不可读，使用普通匹配",
+                                  systemImage: ok ? "checkmark.seal.fill" : "info.circle")
+                                .font(.caption)
+                                .foregroundStyle(ok ? .green : .secondary)
+                            Spacer()
+                            Button("选择酷狗数据目录…") { coordinator.chooseKugouFolder() }
+                            Button("重试") { coordinator.checkKugouFolder(retry: true) }
+                            if coordinator.folderAccess.hasBookmark {
+                                Button("忘记目录") { coordinator.forgetKugouFolder() }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                        }
+                        .controlSize(.small)
+                        if let message = coordinator.folderMessage {
+                            Text(message).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if !ok {
+                            Text("在文件选择器按 ⇧⌘G 前往下方目录，选中后点击「选择此目录」。")
+                                .font(.caption)
+                            Text(coordinator.folderAccess.directory.path)
+                                .font(.caption.monospaced()).textSelection(.enabled)
                         }
                     }
                 }
@@ -175,10 +183,12 @@ public struct BehaviorAndHotkeysView: View {
             .padding(24)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            localAccess = coordinator.lyricClient.hasKugouLocalAccess
+            coordinator.checkKugouFolder()
+        }
+        .onChange(of: coordinator.config.preferLocalKugouCache, initial: true) { _, _ in
+            coordinator.checkKugouFolder()
         }
         .onAppear {
-            localAccess = coordinator.lyricClient.hasKugouLocalAccess
             cachedCount = coordinator.lyricClient.cachedFileCount()
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
         }

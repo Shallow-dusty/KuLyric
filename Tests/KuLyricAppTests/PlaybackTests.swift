@@ -16,9 +16,28 @@ private final class MockLyrics: URLProtocol, @unchecked Sendable {
         let body: [String: Any]
         if url.path == "/search" {
             let item: [String: Any] = ["id": name, "accesskey": "test", "singer": "Artist", "song": name, "duration": 180000]
-            body = ["candidates": name == "Empty" ? [] : [item]]
+            switch name {
+            case "Duet":
+                body = ["candidates": (1...10).map { i -> [String: Any] in
+                    ["id": "duet-\(i)", "accesskey": "test", "singer": "Artist、Guest", "song": name, "duration": 180000]
+                }]
+            case "Short (隐藏副标题)", "Short":
+                body = ["candidates": keyword == "Artist - Short" ? [item] : []]
+            case "Mismatch":
+                body = ["candidates": [["id": "wrong", "accesskey": "test", "singer": "Other", "song": name, "duration": 180000]]]
+            default:
+                body = ["candidates": name == "Empty" ? [] : [item]]
+            }
         } else {
-            let credit = value("id") == "Soundtrack" ? "[ti:Soundtrack (游戏主题曲)]\n[ar:Artist]\n" : ""
+            let credit: String
+            switch value("id") {
+            case "Soundtrack": credit = "[ti:Soundtrack (游戏主题曲)]\n[ar:Artist]\n"
+            case "Short": credit = "[ti:Short (隐藏副标题)]\n[ar:Artist]\n"
+            case "duet-10": credit = "[ti:Duet]\n[ar:Artist/Guest]\n"
+            case "duet-2": credit = "[ti:Duet]\n[ar:Artist]\n"
+            case let id where id.hasPrefix("duet-"): credit = "[ti:Duet (Remix)]\n[ar:Artist/Guest]\n"
+            default: credit = ""
+            }
             let text = credit + "[0,5000]<0,5000,0>\(value("id"))\n[5000,5000]<0,5000,0>Second"
             body = ["content": KRCDecoder.encryptKRC(text)!.base64EncodedString()]
         }
@@ -47,6 +66,26 @@ final class PlaybackTests: XCTestCase {
     @MainActor private func waitForResult(_ coordinator: LyricCoordinator) async throws {
         for _ in 0..<450 where coordinator.isLoadingLyric { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(coordinator.isLoadingLyric)
+    }
+
+    @MainActor func testFolderAccessOnlyRemembersExpectedDirectory() throws {
+        let id = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: id)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let access = KugouFolderAccess(directory: dir, defaults: defaults)
+        XCTAssertFalse(access.accepts(dir.deletingLastPathComponent()))
+        XCTAssertFalse(access.remember(dir.appendingPathComponent("unrelated")))
+        XCTAssertFalse(access.hasBookmark)
+        XCTAssertTrue(access.remember(dir))
+        XCTAssertTrue(access.hasBookmark)
+        access.restore()
+        access.forget()
+        XCTAssertFalse(access.hasBookmark)
     }
 
     @MainActor func testSelectionCannotCrossRecordingsOrSurviveDisconnect() async throws {
@@ -114,6 +153,33 @@ final class PlaybackTests: XCTestCase {
         XCTAssertNil(c.currentLyric)
     }
 
+    @MainActor func testSubtitleFallbackKeepsArtistAndOriginalCacheKey() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let c = makeCoordinator(dir)
+        defer { c.shutdown(); try? FileManager.default.removeItem(at: dir) }
+        let song = track("Short (隐藏副标题)")
+        c.handlePlaybackUpdate(song)
+        try await waitForResult(c)
+        XCTAssertEqual(c.currentLyric?.title, song.title)
+        XCTAssertEqual(c.currentLyric?.source, .kugouOnlineKRC)
+        let result = try await c.lyricClient.resolveLyrics(for: song)
+        XCTAssertTrue(result.cached)
+        XCTAssertEqual(result.lyric?.title, song.title)
+    }
+
+    @MainActor func testTenthKRCBeatsRemixesAndPartialCredits() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let c = makeCoordinator(dir)
+        defer { c.shutdown(); try? FileManager.default.removeItem(at: dir) }
+        var song = track("Duet")
+        song.artist = "Artist、Guest"
+        c.handlePlaybackUpdate(song)
+        try await waitForResult(c)
+        XCTAssertEqual(c.lyricCandidates.count, 10)
+        XCTAssertEqual(c.currentLyric?.lines.first?.text, "duet-10")
+        XCTAssertEqual(c.currentLyric?.source, .kugouOnlineKRC)
+    }
+
     @MainActor func testLateLocalKRCRecoversWithoutAnotherPlaybackNotification() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let c = makeCoordinator(dir)
@@ -139,6 +205,11 @@ final class PlaybackTests: XCTestCase {
         c.handlePlaybackUpdate(track("Empty"))
         try await waitForResult(c)
         XCTAssertEqual(c.statusMessage, "未找到匹配歌词")
+        c.handlePlaybackUpdate(track("Mismatch"))
+        try await waitForResult(c)
+        XCTAssertTrue(c.statusMessage.contains("歌手或时长不符"))
+        XCTAssertEqual(c.lyricCandidates.count, 1)
+        XCTAssertNil(c.currentLyric)
     }
 
     func testBridgeExitDeliversDisconnect() {

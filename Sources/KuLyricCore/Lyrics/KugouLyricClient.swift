@@ -23,7 +23,11 @@ public struct LyricResolution: Sendable {
     public let candidates: [KugouLyricCandidate]
     public let candidateID: String?
     public let cached: Bool
-    public init(_ lyric: ParsedLyric?, candidates: [KugouLyricCandidate] = [], candidateID: String? = nil, cached: Bool = false) {
+    /// Set only when an explicit KuGou ID or audio hash established the association.
+    public let mixID: String?
+    public init(_ lyric: ParsedLyric?, candidates: [KugouLyricCandidate] = [], candidateID: String? = nil,
+                cached: Bool = false, mixID: String? = nil) {
+        self.mixID = mixID
         self.lyric = lyric
         self.candidates = candidates
         self.candidateID = candidateID
@@ -64,6 +68,9 @@ public final class KugouLyricClient: @unchecked Sendable {
         }
     }
 
+    public var kugouDataDirectory: URL { localReader.resolver.directory }
+    public var canReadKugouCatalog: Bool { localReader.resolver.canReadCatalog }
+
     public var hasKugouLocalAccess: Bool {
         localReader.hasContainerReadAccess
     }
@@ -72,33 +79,49 @@ public final class KugouLyricClient: @unchecked Sendable {
     public func resolveLyrics(for track: TrackInfo, preferLocalKugouCache: Bool = true,
                               forceRefresh: Bool = false) async throws -> LyricResolution {
         guard track.isValidTrack else { return LyricResolution(nil) }
-        if !forceRefresh {
-            if let cached = loadCachedLyric(for: track.recordingKey) {
-                return LyricResolution(cached, cached: true)
+        try Task.checkCancellation()
+        let cached = forceRefresh ? nil : loadCacheRecord(for: track.recordingKey)
+        if let cached, cached.manuallySelected { return cached.resolution }
+
+        let local = preferLocalKugouCache && track.isKugou
+        var recording: KugouRecording?
+        func readLinked() -> LyricResolution? {
+            guard local else { return nil }
+            recording = localReader.resolver.resolve(track)
+            return recording.flatMap { localReader.linkedLyric(for: track, recording: $0) }
+        }
+        if forceRefresh {
+            // Refresh bypasses local lyrics, but may still use the recording's identity.
+            if local { recording = localReader.resolver.resolve(track) }
+        } else {
+            if let linked = readLinked() { return linked }
+            // A playback notification can precede either database commit.
+            if local, track.isPlaying, track.duration > 0, localReader.resolver.hasCatalog {
+                try await Task.sleep(for: .milliseconds(250))
+                if let linked = readLinked() { return linked }
             }
-            if preferLocalKugouCache, let local = localReader.findLocalLyric(for: track) {
-                return LyricResolution(local)
-            }
+            if let cached, cached.applies(to: recording) { return cached.resolution }
+            if local, let lyric = localReader.findByFilename(for: track) { return LyricResolution(lyric) }
         }
         try Task.checkCancellation()
         let online: LyricResolution
         do {
-            online = try await resolveOnline(track)
+            online = try await resolveOnline(track, recording: recording)
         } catch {
             try Task.checkCancellation()
-            guard !forceRefresh, track.isPlaying, Self.isTransient(error) else { throw error }
-            // A brief outage on a track change should not leave the title up for the entire song.
-            try await Task.sleep(for: .seconds(2))
-            if preferLocalKugouCache, let local = localReader.findLocalLyric(for: track) {
-                return LyricResolution(local)
-            }
-            return try await resolveOnline(track)
+            guard !forceRefresh, track.isPlaying else { throw error }
+            let retry = Self.isTransient(error)
+            if retry { try await Task.sleep(for: .seconds(2)) }
+            if let linked = readLinked() { return linked }
+            if local, let lyric = localReader.findByFilename(for: track) { return LyricResolution(lyric) }
+            guard retry else { throw error }
+            online = try await resolveOnline(track, recording: recording)
         }
-        // KuGou can finish writing its local KRC just after the first Now Playing notification.
-        if online.lyric == nil, !forceRefresh, track.isPlaying, preferLocalKugouCache, hasKugouLocalAccess {
-            try await Task.sleep(for: .seconds(1))
-            if let local = localReader.findLocalLyric(for: track) {
-                return LyricResolution(local, candidates: online.candidates)
+        if !forceRefresh, track.isPlaying, local, online.mixID == nil {
+            if online.lyric == nil, hasKugouLocalAccess { try await Task.sleep(for: .seconds(1)) }
+            if let linked = readLinked() { return linked }
+            if online.lyric == nil, let lyric = localReader.findByFilename(for: track) {
+                return LyricResolution(lyric, candidates: online.candidates)
             }
         }
         return online
@@ -110,31 +133,96 @@ public final class KugouLyricClient: @unchecked Sendable {
         return [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(network.code)
     }
 
-    private func resolveOnline(_ track: TrackInfo) async throws -> LyricResolution {
+    private func resolveOnline(_ track: TrackInfo, recording: KugouRecording?) async throws -> LyricResolution {
         try Task.checkCancellation()
-        let ranked = rankCandidates(try await searchCandidates(for: track), for: track)
-        let accepted = Array(ranked.filter { LyricMatcher.accepts($0, for: track) }.prefix(3))
-        return try await downloadBest(accepted, for: track, choices: ranked, validateMetadata: true)
+        var choices: [KugouLyricCandidate] = []
+        if let recording, let hash = recording.audioHash {
+            do {
+                choices = try await queryKugouSearch(keyword: track.displayArtist + " - " + track.displayTitle,
+                    durationMs: Int((track.duration * 1000).rounded()), hash: hash, mixID: recording.mixID)
+            } catch LyricFetchError.http(400) {
+                // Older endpoints may not accept the additional fields.
+            }
+        }
+        if !choices.contains(where: { recording?.contains(lyricID: $0.id) == true }) {
+            var seen = Set(choices.map(\.id))
+            let fallback = try await searchCandidates(for: track)
+            choices.append(contentsOf: fallback.filter { seen.insert($0.id).inserted })
+        }
+        let ranked = rankCandidates(choices, for: track)
+        // An optional hash parameter can be ignored by the server. Only a known
+        // lyric ID can bypass the normal title, artist and version checks.
+        var byID = Dictionary(ranked.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let linked = recording?.links.compactMap { byID.removeValue(forKey: $0.lyricID) } ?? []
+        let accepted = ranked.filter { byID[$0.id] != nil && LyricMatcher.accepts($0, for: track) }
+        return try await download(linked + accepted, for: track, choices: ranked, validateMetadata: true, recording: recording)
+    }
+
+    private typealias Download = (Int, Result<ParsedLyric?, Error>)
+
+    private func downloadBatch(_ candidates: ArraySlice<KugouLyricCandidate>, format: String, track: TrackInfo) async -> [Download] {
+        await withTaskGroup(of: Download.self) { group in
+            for i in candidates.indices {
+                group.addTask {
+                    do {
+                        try Task.checkCancellation()
+                        let lyric = try await self.downloadCandidate(candidates[i], format: format, fallbackTrack: track)
+                        return (i, .success(lyric))
+                    } catch { return (i, .failure(error)) }
+                }
+            }
+            var responses: [Download] = []
+            for await response in group { responses.append(response) }
+            return responses.sorted { $0.0 < $1.0 }
+        }
     }
 
     public func downloadBest(_ candidates: [KugouLyricCandidate], for track: TrackInfo,
                              choices: [KugouLyricCandidate], validateMetadata: Bool = false) async throws -> LyricResolution {
+        try await download(candidates, for: track, choices: choices, validateMetadata: validateMetadata, recording: nil)
+    }
+
+    private func download(_ candidates: [KugouLyricCandidate], for track: TrackInfo,
+                          choices: [KugouLyricCandidate], validateMetadata: Bool,
+                          recording: KugouRecording?) async throws -> LyricResolution {
         var failure: Error?
+        var receivedLyrics = false
         for format in ["krc", "lrc"] {
-            for item in candidates {
+            // The first match normally succeeds. Only fan out on a miss, and keep
+            // the original ranking even when responses finish in a different order.
+            var start = 0
+            while start < candidates.count {
                 try Task.checkCancellation()
-                do {
-                    if let lyric = try await downloadCandidate(item, format: format, fallbackTrack: track), !lyric.isEmpty {
+                let end = min(candidates.count, start + (start == 0 ? 1 : 3))
+                let batch = await downloadBatch(candidates[start..<end], format: format, track: track)
+                var interruption: Error?
+                try Task.checkCancellation()
+                for (index, response) in batch {
+                    switch response {
+                    case .success(let lyric):
+                        guard var lyric, !lyric.isEmpty else { continue }
+                        receivedLyrics = true
+                        let id = candidates[index].id
+                        if let recording, recording.contains(lyricID: id) {
+                            guard lyric.fitsRecording(track) else { continue }
+                            lyric.title = track.displayTitle
+                            lyric.artist = track.displayArtist
+                            return LyricResolution(lyric, candidates: choices, candidateID: id, mixID: recording.mixID)
+                        }
                         if validateMetadata && !LyricMatcher.matches(title: lyric.title, artist: lyric.artist, track: track) { continue }
-                        return LyricResolution(lyric, candidates: choices, candidateID: item.id)
+                        return LyricResolution(lyric, candidates: choices, candidateID: id)
+                    case .failure(let error):
+                        // Do not hammer the same endpoint for every ID during an outage.
+                        if Self.isTransient(error) { interruption = error }
+                        if case LyricFetchError.http(429) = error { interruption = error }
+                        failure = error
                     }
-                } catch {
-                    try Task.checkCancellation()
-                    failure = error
                 }
+                if let interruption { throw interruption }
+                start = end
             }
         }
-        if let failure { throw failure }
+        if let failure, !receivedLyrics { throw failure }
         return LyricResolution(nil, candidates: choices)
     }
 
@@ -151,29 +239,27 @@ public final class KugouLyricClient: @unchecked Sendable {
     }
 
     public func searchCandidates(for track: TrackInfo) async throws -> [KugouLyricCandidate] {
-        let primaryKeyword: String
-        if track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            primaryKeyword = track.displayTitle
-        } else {
-            primaryKeyword = "\(track.displayArtist) - \(track.displayTitle)"
-        }
         let durationMs = max(0, Int((track.duration * 1000.0).rounded()))
-
-        let firstTry = try await queryKugouSearch(keyword: primaryKeyword, durationMs: durationMs)
-        if !firstTry.isEmpty {
-            return firstTry
+        let base = LyricMatcher.searchBase(track.displayTitle)
+        let prefix = track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : track.displayArtist + " - "
+        // For common song names, dropping the artist together with the subtitle
+        // can return a completely unrelated artist even with the correct duration.
+        // Keep the legacy broad search for manual selection. Automatic acceptance
+        // always uses the original track, including any Live/Remix edition.
+        let broad = Self.sanitizeSearchTitle(base)
+        let queries = [(prefix + track.displayTitle, durationMs), (prefix + base, durationMs),
+                       (base, durationMs), (broad, durationMs), (broad, 0)]
+        var results: [KugouLyricCandidate] = []
+        var seen = Set<String>()
+        var attempted = Set<String>()
+        for (keyword, duration) in queries {
+            guard attempted.insert("\(duration):\(keyword)").inserted else { continue }
+            try Task.checkCancellation()
+            let items = try await queryKugouSearch(keyword: keyword, durationMs: duration)
+            results.append(contentsOf: items.filter { seen.insert($0.id).inserted })
+            if results.contains(where: { LyricMatcher.accepts($0, for: track) }) { break }
         }
-
-        // Fallback search with sanitized title when "artist - title" yields no hit (e.g. Live / feat. / multi-artist)
-        let cleanedTitle = Self.sanitizeSearchTitle(track.displayTitle)
-        if !cleanedTitle.isEmpty && cleanedTitle != primaryKeyword {
-            let secondTry = try await queryKugouSearch(keyword: cleanedTitle, durationMs: durationMs)
-            if !secondTry.isEmpty {
-                return secondTry
-            }
-            return try await queryKugouSearch(keyword: cleanedTitle, durationMs: 0)
-        }
-        return []
+        return results
     }
 
     public static func sanitizeSearchTitle(_ raw: String) -> String {
@@ -183,7 +269,8 @@ public final class KugouLyricClient: @unchecked Sendable {
         return stripped.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : stripped
     }
 
-    private func queryKugouSearch(keyword: String, durationMs: Int) async throws -> [KugouLyricCandidate] {
+    private func queryKugouSearch(keyword: String, durationMs: Int, hash: String? = nil,
+                                  mixID: String? = nil) async throws -> [KugouLyricCandidate] {
         var components = URLComponents(string: "https://lyrics.kugou.com/search")!
         components.queryItems = [
             URLQueryItem(name: "ver", value: "1"),
@@ -193,6 +280,10 @@ public final class KugouLyricClient: @unchecked Sendable {
             URLQueryItem(name: "duration", value: durationMs > 0 ? "\(durationMs)" : "")
         ]
 
+        if let hash, let mixID {
+            components.queryItems?.append(URLQueryItem(name: "hash", value: hash))
+            components.queryItems?.append(URLQueryItem(name: "album_audio_id", value: mixID))
+        }
         guard let url = components.url else { return [] }
         var req = URLRequest(url: url)
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
@@ -253,41 +344,20 @@ public final class KugouLyricClient: @unchecked Sendable {
     }
 
     public func rankCandidates(_ candidates: [KugouLyricCandidate], for track: TrackInfo) -> [KugouLyricCandidate] {
-        let targetTitle = track.displayTitle.lowercased()
-        let targetArtist = track.displayArtist.lowercased()
-        let targetDurMs = Int((track.duration * 1000.0).rounded())
-
-        return candidates.sorted { lhs, rhs in
-            candidateFitness(lhs, targetTitle: targetTitle, targetArtist: targetArtist, targetDurMs: targetDurMs)
-                > candidateFitness(rhs, targetTitle: targetTitle, targetArtist: targetArtist, targetDurMs: targetDurMs)
+        let title = LyricMatcher.titleKey(track.title)
+        let artist = LyricMatcher.normalized(track.artist)
+        func fitness(_ item: KugouLyricCandidate) -> Double {
+            var score = Double(item.score)
+            if LyricMatcher.accepts(item, for: track) { score += 100 }
+            if LyricMatcher.titleKey(item.song) == title { score += 40 }
+            if LyricMatcher.normalized(item.singer) == artist { score += 35 }
+            if track.duration > 0, item.durationMs > 0 {
+                let difference = abs(Double(item.durationMs) / 1000 - track.duration)
+                score += max(-25, 30 - difference * 5)
+            }
+            return score
         }
-    }
-
-    private func candidateFitness(
-        _ c: KugouLyricCandidate,
-        targetTitle: String,
-        targetArtist: String,
-        targetDurMs: Int
-    ) -> Double {
-        var fit = Double(c.score)
-        let songLower = c.song.lowercased()
-        let singerLower = c.singer.lowercased()
-
-        if songLower == targetTitle { fit += 40 }
-        else if songLower.contains(targetTitle) || targetTitle.contains(songLower) { fit += 20 }
-
-        if !targetArtist.isEmpty && targetArtist != "未知歌手" {
-            if singerLower == targetArtist { fit += 35 }
-            else if singerLower.contains(targetArtist) || targetArtist.contains(singerLower) { fit += 18 }
-        }
-
-        if targetDurMs > 0 && c.durationMs > 0 {
-            let diffSec = abs(Double(targetDurMs) - Double(c.durationMs)) / 1000.0
-            if diffSec <= 2.0 { fit += 30 }
-            else if diffSec <= 5.0 { fit += 15 }
-            else if diffSec > 20.0 { fit -= 25 }
-        }
-        return fit
+        return candidates.map { ($0, fitness($0)) }.sorted { $0.1 > $1.1 }.map { $0.0 }
     }
 
     // MARK: - Local Disk Cache
@@ -324,22 +394,33 @@ public final class KugouLyricClient: @unchecked Sendable {
         let candidateID: String?
         let manuallySelected: Bool
         let lyric: ParsedLyric
+        let mixID: String? // Absent in legacy version 2 caches.
+
+        var resolution: LyricResolution {
+            LyricResolution(lyric, candidateID: candidateID, cached: true, mixID: mixID)
+        }
+
+        func applies(to recording: KugouRecording?) -> Bool {
+            guard let recording else { return true }
+            if let mixID, mixID != recording.mixID { return false }
+            return recording.links.isEmpty || recording.contains(lyricID: candidateID)
+        }
     }
 
-    private func loadCachedLyric(for key: String) -> ParsedLyric? {
+    private func loadCacheRecord(for key: String) -> CacheRecord? {
         let url = cacheURL(for: key)
         guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 16 * 1024 * 1024,
               let data = try? Data(contentsOf: url),
               let entry = try? JSONDecoder().decode(CacheRecord.self, from: data),
               entry.version == 2, entry.recordingKey == key, entry.lyric.isValidTimeline,
               entry.manuallySelected || Date().timeIntervalSince(entry.savedAt) < 90 * 86400 else { return nil }
-        return entry.lyric
+        return entry
     }
 
     public func commit(_ result: LyricResolution, for key: String, manual: Bool) throws {
         guard !result.cached, let lyric = result.lyric else { return }
         let entry = CacheRecord(version: 2, recordingKey: key, savedAt: Date(), candidateID: result.candidateID,
-                                manuallySelected: manual, lyric: lyric)
+                                manuallySelected: manual, lyric: lyric, mixID: result.mixID)
         let data = try JSONEncoder().encode(entry)
         try Task.checkCancellation()
         try data.write(to: cacheURL(for: key), options: .atomic)

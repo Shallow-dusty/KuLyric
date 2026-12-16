@@ -73,6 +73,54 @@ final class RegressionTests: XCTestCase {
         XCTAssertFalse(LyricMatcher.accepts(candidate, for: track))
     }
 
+    func testSubtitleNeedsArtistAndCloseDurationAndDoesNotEraseEditions() {
+        var target = TrackInfo(title: "远航（下一站）", artist: "歌手", duration: 182.4)
+        var candidate = KugouLyricCandidate(id: "1", accesskey: "test", song: "远航", singer: "歌手", durationMs: 182000, score: 80)
+        XCTAssertTrue(LyricMatcher.accepts(candidate, for: target))
+        candidate.durationMs = 176000
+        XCTAssertFalse(LyricMatcher.accepts(candidate, for: target))
+        candidate.durationMs = 182000
+        candidate.song = "远航 (另一站)"
+        XCTAssertFalse(LyricMatcher.accepts(candidate, for: target))
+        candidate.song = "远航"
+        target.artist = ""
+        XCTAssertFalse(LyricMatcher.accepts(candidate, for: target))
+        target.artist = "歌手"
+        for edition in ["Live", "Remix", "DJ版", "翻唱", "纯音乐", "伴奏", "Acoustic", "Demo", "现场"] {
+            target.title = "远航 (\(edition))"
+            XCTAssertFalse(LyricMatcher.accepts(candidate, for: target), edition)
+        }
+    }
+
+    func testAliasesAndCollaboratorsMustAccountForEveryCredit() {
+        let song = TrackInfo(title: "远航", artist: "示例（海风）、朋友", duration: 182)
+        for artist in ["海风/朋友", "朋友 & 示例", "示例（海风），朋友"] {
+            XCTAssertTrue(LyricMatcher.matches(title: song.title, artist: artist, track: song), artist)
+        }
+        for artist in ["海风", "示例", "风、朋友", "别人、朋友", "海风、朋友、第三人"] {
+            XCTAssertFalse(LyricMatcher.matches(title: song.title, artist: artist, track: song), artist)
+        }
+    }
+
+    func testLocalSubtitleLookupChecksFilenameAndEmbeddedCredits() throws {
+        let folder = dir.appendingPathComponent("Documents")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let song = TrackInfo(title: "远航（下一站）", artist: "示例（海风）", duration: 182)
+        func save(_ name: String, _ metadata: String) throws {
+            let bytes = try XCTUnwrap(KRCDecoder.encryptKRC(metadata + "[150000,1000]<0,1000,0>测试"))
+            try bytes.write(to: folder.appendingPathComponent(name))
+        }
+        try save("别人 - 远航.krc", "")
+        try save("远航.krc", "")
+        try save("示例（海风） - 远航.krc", "[ti:远航 (Remix)]\n[ar:海风]\n")
+        XCTAssertNil(KugouLocalCacheReader(containerRoot: dir).findLocalLyric(for: song))
+        try save("海风 - 远航_0123456789abcdef0123456789abcdef.krc", "")
+        let lyric = try XCTUnwrap(KugouLocalCacheReader(containerRoot: dir).findLocalLyric(for: song))
+        XCTAssertEqual(lyric.title, song.title)
+        XCTAssertEqual(lyric.artist, song.artist)
+        XCTAssertTrue(lyric.hasWordTiming)
+    }
+
     func testRecordingIdentitySeparatesVersions() {
         var other = track
         other.duration = 80
